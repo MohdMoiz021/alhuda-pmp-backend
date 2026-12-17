@@ -22,7 +22,8 @@ const forgotPassword = async (req, res) => {
     const userResult = await pool.query(
       `SELECT id, email, first_name, last_name, role 
        FROM users 
-       WHERE email = $1 AND is_active = true`,
+       WHERE LOWER(TRIM(email)) = LOWER(TRIM($1)) AND is_active = true
+       ORDER BY id LIMIT 1`,
       [email]
     );
 

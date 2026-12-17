@@ -22,6 +22,12 @@ const http = require('http');
 const { Server } = require('socket.io');
 
 const app = express();
+
+// The API runs behind nginx on the same box. Without this, req.ip is 127.0.0.1 for
+// EVERY visitor, so the per-IP auth rate limit (20 / 15 min) and the per-IP signup cap
+// were shared by all users at once — causing random "failed" logins/registrations.
+// `1` = trust exactly one proxy hop (nginx). Override with TRUST_PROXY if that changes.
+app.set('trust proxy', process.env.TRUST_PROXY ? (isNaN(process.env.TRUST_PROXY) ? process.env.TRUST_PROXY : parseInt(process.env.TRUST_PROXY, 10)) : 1);
 const server = http.createServer(app);
 
 // Socket.io setup for real-time communication

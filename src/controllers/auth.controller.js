@@ -6,12 +6,23 @@ const { sendEmail, emailTemplates } = require('../../services/emailService');
 const { verifyTurnstile } = require('../utils/turnstile');
 
 const SIGNUP_IP_DAILY_MAX = parseInt(process.env.SIGNUP_IP_DAILY_MAX || '5', 10);
-const clientIp = (req) => (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || null;
+// Real client IP. server.js sets `trust proxy` for the nginx hop, so req.ip is the
+// visitor's address (not 127.0.0.1) and can't be spoofed via X-Forwarded-For.
+const clientIp = (req) => {
+  const ip = req.ip || req.socket?.remoteAddress || null;
+  return ip ? ip.replace(/^::ffff:/, '') : null;
+};
+
 // Hidden honeypot form field — real users never fill it.
+// NOTE: the field used to be called `company_website`, but browser autofill (Chrome/Edge)
+// filled it in for real users next to "Company Name", so genuine partners were rejected
+// as bots. The field now has a name autofill doesn't recognise; the old name is ignored.
 const honeypotTripped = (body) => {
-  const v = body && (body.company_website ?? body.website ?? body.url);
+  const v = body && body.hp_check;
   return typeof v === 'string' && v.trim().length > 0;
 };
+
+const normalizeEmail = (email) => (typeof email === 'string' ? email.trim().toLowerCase() : email);
 
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
 const EMAIL_VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
@@ -130,7 +141,8 @@ const sendVerificationEmail = async (user, token) => {
 // Login User
 const login = async (req, res) => {
   try {
-    const { email, password, turnstile_token } = req.body;
+    const { password, turnstile_token } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     // Basic validation
     if (!email || !password) {
@@ -152,7 +164,8 @@ const login = async (req, res) => {
 
     // Find user by email
     const userResult = await pool.query(
-      'SELECT * FROM users WHERE email = $1',
+      // Case-insensitive: older accounts may be stored with capitals (e.g. phone auto-capitalised).
+      'SELECT * FROM users WHERE LOWER(TRIM(email)) = $1 ORDER BY id LIMIT 1',
       [email]
     );
 
@@ -395,7 +408,6 @@ const login = async (req, res) => {
 const register = async (req, res) => {
   try {
     const { 
-      email, 
       password, 
       first_name, 
       last_name, 
@@ -407,6 +419,7 @@ const register = async (req, res) => {
       turnstile_token,
       role
     } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email || !password || !role) {
       return res.status(400).json({
@@ -429,11 +442,13 @@ const register = async (req, res) => {
     if (isPublicSignup) {
       if (honeypotTripped(req.body)) {
         // Silent-ish reject; don't tell the bot what tripped it.
-        return res.status(400).json({ success: false, status: 'bot_check_failed', message: 'Registration could not be completed. Please try again.' });
+        console.warn(`🛡️  Honeypot tripped on register for ${email} from ${clientIp(req)}`);
+        return res.status(400).json({ success: false, status: 'bot_check_failed', message: 'Registration could not be completed. Please refresh the page and try again.' });
       }
 
       const turnstile = await verifyTurnstile(turnstile_token, clientIp(req));
       if (!turnstile.ok) {
+        console.warn(`🛡️  Turnstile failed on register for ${email} from ${clientIp(req)}: ${turnstile.reason}`);
         return res.status(400).json({
           success: false,
           status: 'captcha_failed',
@@ -450,6 +465,7 @@ const register = async (req, res) => {
           [ip]
         );
         if (recent.rows[0].count >= SIGNUP_IP_DAILY_MAX) {
+          console.warn(`🛡️  Signup IP cap hit for ${ip} (${recent.rows[0].count} in 24h)`);
           return res.status(429).json({
             success: false,
             status: 'too_many_signups',
@@ -477,14 +493,23 @@ const register = async (req, res) => {
 
     // Check if user exists
     const existingUser = await pool.query(
-      'SELECT id FROM users WHERE email = $1',
+      'SELECT id FROM users WHERE LOWER(TRIM(email)) = $1',
       [email]
     );
 
     if (existingUser.rows.length > 0) {
       return res.status(400).json({
         success: false,
-        message: 'User already exists with this email'
+        message: 'An account with this email already exists. Please sign in, or use "Forgot password" if needed.'
+      });
+    }
+
+    // Validate BEFORE inserting — previously this ran after the INSERT, so the account was
+    // created but the user was told registration failed (and then "already exists" on retry).
+    if (referral_code && String(referral_code).length > 50) {
+      return res.status(400).json({
+        success: false,
+        message: 'Referral code too long'
       });
     }
 
@@ -532,12 +557,6 @@ const newUser = await pool.query(
   ]
 );
 
-if (referral_code && referral_code.length > 50) {
-  return res.status(400).json({
-    success: false,
-    message: 'Referral code too long'
-  });
-}
     const user = newUser.rows[0];
     const token = generateToken(user);
 
@@ -620,9 +639,22 @@ if (referral_code && referral_code.length > 50) {
 
   } catch (error) {
     console.error('Registration error:', error);
+    // Turn common database errors into messages the user can act on.
+    if (error && error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this email already exists. Please sign in, or use "Forgot password" if needed.'
+      });
+    }
+    if (error && error.code === '22001') {
+      return res.status(400).json({
+        success: false,
+        message: 'One of the fields is too long. Please shorten it and try again.'
+      });
+    }
     res.status(500).json({
       success: false,
-      message: 'Server error during registration'
+      message: 'Server error during registration. Please try again in a moment.'
     });
   }
 };
@@ -1166,13 +1198,13 @@ const resendVerification = async (req, res) => {
     res.json({ success: true, message: 'If that account exists and is unverified, a new verification email has been sent.' });
 
   try {
-    const { email } = req.body;
+    const email = normalizeEmail(req.body.email);
     if (!email) {
       return res.status(400).json({ success: false, message: 'Email is required' });
     }
 
     const result = await pool.query(
-      `SELECT id, email, first_name, last_name, email_verified FROM users WHERE email = $1`,
+      `SELECT id, email, first_name, last_name, email_verified FROM users WHERE LOWER(TRIM(email)) = $1 ORDER BY id LIMIT 1`,
       [email]
     );
     if (result.rows.length === 0 || result.rows[0].email_verified) {
